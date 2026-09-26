@@ -56,13 +56,29 @@ step 18f.
 
 Two operating points
 --------------------
-The cuts differ by arm, and that is a finding about the two samplers rather than
-a patch. Dream's schedule is adaptive - zero to five positions revealed per
-round, 37% of rounds revealing nothing - and step 17e measured both of Dream's
-measures shifted towards "converged": stable_top3 up, cands_top3 down from 4.00
-to 2.50. Under LLaDA's cuts that shift swept 71% of Dream's wrong answers into
-locked_in against 43% by hand. Each arm's cuts were fitted and validated against
-that arm's own blind, two-annotator hand labels.
+The cuts differ by arm. Step 17e measured Dream's stable_top3 higher and its
+cands_top3 lower than LLaDA's (4.00 -> 2.50); under LLaDA's cuts that swept 71%
+of Dream's wrong answers into locked_in against 43% by hand. Each arm's cuts were
+therefore fitted and validated against that arm's own blind, two-annotator hand
+labels, and the labels stand on that validation.
+
+WHY the distributions differ is not established, and this docstring no longer
+claims to know. An earlier version said Dream's schedule was "adaptive" and that
+Dream "converges faster". Step 19b tested both, 1,500 trajectories per arm:
+
+  * Dream's schedule (alg='origin') is a COIN: Poisson(1) counts per round
+    (dispersion 0.99, P(0) 36.5% against e^-1 = 36.8%) and a choice of position
+    independent of the model's confidence (pooled tie-excluded AUROC 0.500 over
+    59,440 rounds). LLaDA's, by contrast, always reveals the most confident
+    eligible position (0.00% violations over 93,000 rounds). Neither schedule
+    carries information in its timing.
+  * "Converges faster" found no support in the one comparison built to avoid the
+    schedule confound - rounds 0-7, where both samplers have revealed almost
+    nothing (Dream minus LLaDA, top-3 distinct argmax: -0.24, inside the declared
+    +/-0.3 band, and in the direction an answer-length selection effect alone
+    would produce: Dream answers average ~4 content tokens, LLaDA's ~19).
+
+See claude/dream-reveal-schedule-question.md.
 
 Nothing in this module substitutes a default for a missing or unparseable value.
 A row that cannot be measured is "unknown", and `validate_row` refuses a row
