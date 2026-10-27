@@ -45,14 +45,17 @@ so every per-mode table can be reported with and without those rows.
 `classify()` can no longer return "untestable"; the name survives only in
 `LEGACY_MODES` so older CSVs can still be read.
 
-Gate 2, NOT yet repaired
-------------------------
-`gold_ever` is a whole-string match: a gold of `Makoto, born July 15, 1980`
-never matches a trace holding `Makoto Kinaka`, and a gold shorter than four
-characters is never testable at all. Its recall on Dream is about 40%. Step 18e
-showed repairing it does not move the fitted cuts; it does change the size of
-the interleaving class, so it must be repaired before step 23 and is tracked as
-step 18f.
+Gate 2, repaired at step 18f
+----------------------------
+`gold_ever` used to be a whole-string match: a gold of `Makoto, born July 15,
+1980` never matched a trace holding `Makoto Kinaka`, and a gold shorter than
+four characters was never testable at all - recall about 40% on Dream (step
+18d). Step 18f repaired it in `src/gold_match.py`: matcher M3 (core aliases,
+numbers of three or more digits, all content words of a multi-word alias in
+any order), and a round match counts only when the final answer itself does
+not match. The rule in this module did not change - only the `gold_ever` and
+`gold_testable` flags it reads (`step18f_final_modes.csv`). Step 18e had shown
+that the repair does not move the fitted cuts.
 
 Two operating points
 --------------------
@@ -83,9 +86,21 @@ See claude/dream-reveal-schedule-question.md.
 Nothing in this module substitutes a default for a missing or unparseable value.
 A row that cannot be measured is "unknown", and `validate_row` refuses a row
 that lacks a field outright.
+
+Step 23f additions
+------------------
+At the end of this module, ADDED in step 23f (claude/step23e-preregistration.md):
+
+  * `CALIBRATED` and `classify_calibrated()` - the (arm, dataset) guard. New code
+    calls `classify_calibrated(row, arm, dataset)`, which refuses a dataset the
+    cuts were never validated on. `classify()` itself is unchanged.
+  * the SECONDARY flags Frozen (strong and weak form) and Chimera. They are
+    reported beside a mode and never replace it: MODES stays five.
 """
 
 from typing import Mapping
+
+import numpy as np
 
 # ---------------------------------------------------------------------------
 #  Cuts. Exact decimals - never np.arange; see claude/numeric-thresholds-rule.md.
@@ -203,3 +218,223 @@ def classify_legacy(row: Mapping, cuts: Mapping) -> str:
     if row["gold_ever"]:
         return "interleaving"
     return cut_verdict(row, cuts)
+
+
+# ===========================================================================
+#  Step 23f additions - the calibration guard and the secondary flags
+# ===========================================================================
+# Everything below was ADDED in step 23f (claude/step23e-preregistration.md).
+# Nothing above changed: `classify()`, the cuts and the five MODES are exactly
+# as certified, and step 23f's LOCK checks that object by object against the
+# step-23c freeze ("extended", never "changed").
+
+# ---------------------------------------------------------------------------
+#  The calibration guard
+# ---------------------------------------------------------------------------
+# The (arm, dataset) pairs whose cuts were validated, against that arm's blind
+# hand labels, for per-mode use. CUTS is keyed by arm only, so `classify()`
+# would label ANY dataset with fact-QA cuts - and step 17d showed that cuts do
+# not transfer silently (LLaDA's swept 71% of Dream into locked_in, against 43%
+# by hand).
+#
+# CommonsenseQA is left out: its mode split is known to be miscalibrated
+# (~4.6-token answers, claude/phase-c-complete.md), and it stays out of every
+# per-mode table. A techqa dataset enters only through step T6's transfer check
+# or a validated refit (step T8), by an edit to this set that the step making
+# it records.
+CALIBRATED = frozenset({("llada", "triviaqa"), ("llada", "hotpotqa"),
+                        ("dream", "triviaqa"), ("dream", "hotpotqa")})
+
+
+def classify_calibrated(row: Mapping, arm: str, dataset: str,
+                        allow_uncalibrated: bool = False) -> str:
+    """`classify(row, arm)`, but only on a dataset the arm's cuts were validated on.
+
+    The entry point for every step from 23f on. A step that labels an
+    uncalibrated dataset ON PURPOSE (T6's transfer check) passes
+    `allow_uncalibrated=True` and reports that it did. Raises ValueError
+    otherwise. `classify()` keeps its certified signature, so nothing that
+    produced a certified table changes.
+    """
+    if (arm, dataset) not in CALIBRATED and not allow_uncalibrated:
+        raise ValueError(
+            f"({arm!r}, {dataset!r}) is not in CALIBRATED: the {arm} cuts were never "
+            f"validated on {dataset}. Pass allow_uncalibrated=True only in a step "
+            f"that tests their transfer, and report it.")
+    return classify(row, arm)
+
+
+# ---------------------------------------------------------------------------
+#  Secondary flags: Frozen (strong and weak form) and Chimera
+# ---------------------------------------------------------------------------
+# The modes whose answers carry a claim the flags can test. Echo restates the
+# question and degenerate ran out of budget; neither commits to an answer.
+FLAG_MODES = ("locked_in", "interleaving", "inconsistent")
+
+FROZEN_K = 3                      # decision E2: the gold held in the last 3 rounds
+FROZEN_K_SENSITIVITY = (1, 8)     # the final round alone; the last 8 rounds
+FROZEN_STATUSES = ("frozen", "frozen_untestable", "dropped")
+WEAK_QUANTILE = 95.0              # decision E3: the cut is this percentile of the
+                                  # arm's CORRECT answers - no label is read to set it
+CHIMERA_HOLD = 3                  # a candidate is a state held >= 3 consecutive rounds
+
+
+def frozen_status(mode: str, held_end: bool, gold_in_question: bool) -> str:
+    """The strong form of Frozen for one wrong answer (23e section 4.1).
+
+        mode is not interleaving       ""                    no claim to test
+        the gold occurs in the question  "frozen_untestable"   reported apart
+        the gold is held at the end      "frozen"
+        otherwise                        "dropped"
+
+    So interleaving = frozen + dropped + frozen_untestable, by construction.
+    The question guard decides on its own: an answer whose gold the question
+    already contains is untestable whether or not the gold is held at the end.
+    """
+    if mode != "interleaving":
+        return ""
+    if gold_in_question:
+        return "frozen_untestable"
+    return "frozen" if held_end else "dropped"
+
+
+def weak_frozen_cut(late_regret_of_correct, quantile: float = WEAK_QUANTILE) -> float:
+    """The weak form's cut (23e section 4.2): the `quantile` percentile (numpy,
+    linear interpolation) of late regret over CORRECT answers, undefined values
+    left out. NaN if no correct answer has a defined late regret."""
+    x = np.asarray(list(late_regret_of_correct), dtype=float)
+    x = x[~np.isnan(x)]
+    if not x.size:
+        return float("nan")
+    return float(np.percentile(x, quantile, method="linear"))
+
+
+def weak_frozen(mode: str, late_regret: float, cut: float) -> bool:
+    """The weak form of Frozen (23e section 4.2): late regret STRICTLY above the
+    cut, on a wrong answer whose mode carries a claim (FLAG_MODES). An undefined
+    late regret or cut is never flagged. With a cut of 0 this is "any late
+    regret", which the reporting step must say."""
+    if mode not in FLAG_MODES:
+        return False
+    value, threshold = float(late_regret), float(cut)
+    if value != value or threshold != threshold:          # NaN
+        return False
+    return value > threshold
+
+
+def chimera_rounds(revealed_at, span_end: int, before: int) -> int:
+    """How many leading rounds Chimera's candidates are drawn from.
+
+    The rounds before `before` (56, where the late window starts) in which the
+    answer span was still OPEN: entered with at least one span position masked,
+    i.e. up to and including the round its last position was revealed. After
+    that the span's committed tokens are fixed, and a state held then only
+    shows the model agreeing with its own commitment - not an earlier answer it
+    held. (Revision of 23e section 4.3, conditions 1 and 4, made 2026-10-16
+    before run 1: with the window ending at 56 for every answer, condition 4
+    failed by construction whenever the span was complete before round 54 -
+    every LLaDA answer inside its first 32-position block, which is decoded in
+    rounds 0-31.)
+    """
+    if span_end <= 0:
+        return 0
+    complete = int(np.max(np.asarray(revealed_at)[:int(span_end)]))
+    return max(0, min(complete + 1, int(before)))
+
+
+def held_states(states, hold: int = CHIMERA_HOLD) -> list:
+    """Chimera's candidates (23e section 4.3, condition 1).
+
+    `states` is (rounds, positions): row t is the argmax vector over the answer
+    span at round t - token ids as first written, or their content keys under
+    amendment A1 (`gold_match.content_key`), so that two rounds differing only
+    by a leading space or a full stop hold the same state. The caller passes
+    only the rounds of the candidate window (`chimera_rounds`), so a run that
+    continues past it counts up to its edge. A candidate is a distinct state
+    held for at least `hold` consecutive rounds. Returns (state, first_round,
+    last_round) for the first qualifying run of each distinct state, in order
+    of appearance; a state is a tuple of plain Python values.
+    """
+    s = np.asarray(states)
+    out, seen = [], set()
+    n = s.shape[0] if s.ndim == 2 else 0
+    start = 0
+    for t in range(1, n + 1):
+        if t == n or not np.array_equal(s[t], s[start]):
+            if t - start >= hold:
+                key = tuple(s[start].tolist())
+                if key not in seen:
+                    seen.add(key)
+                    out.append((key, start, t - 1))
+            start = t
+    return out
+
+
+def word_index(word_start) -> np.ndarray:
+    """The word number of every token (0 for the first word), from per-token
+    word-start flags (`gold_match.word_starts`)."""
+    idx = np.cumsum(np.asarray(word_start, dtype=bool)).astype(np.int64)
+    return idx - idx[0] if idx.size else idx
+
+
+def chimera(final_span, candidates, word_ids, blank=None) -> dict:
+    """Chimera, conditions 2-4 (23e section 4.3), for one wrong answer.
+
+        final_span   the committed tokens of the answer span - token ids, or
+                     their content keys under amendment A1
+        candidates   `held_states(...)` of the same span, in the same terms
+                     (condition 1)
+        word_ids     `word_index(...)` of the final span's tokens
+        blank        amendment A1: the key of a token WITHOUT content (""). A
+                     position whose committed token has it can be neither p
+                     nor q, so a splice cannot rest on a full stop or an end
+                     token. None - as first written - lets every position count.
+
+    The answer is a chimera when two different candidates A and B and two
+    positions p != q exist such that the final token at p is A's and not B's
+    and the final token at q is B's and not A's (condition 2), with p and q in
+    the same word or in adjacent words (condition 3), and the final state was
+    not itself a candidate (condition 4): it splices two answers the model held
+    without ever holding the splice.
+
+    Returns
+        flag     conditions 2, 3 and 4 all hold
+        near     condition 2 holds but 3 or 4 fails (section 5's near-miss)
+        cond2, cond3, cond4, n_candidates
+        witness  (index of A, index of B, p, q): the first pair meeting 2 and 3,
+                 or else the first pair meeting 2, at its closest p and q;
+                 None if no pair meets 2
+    """
+    final = tuple(v.item() if hasattr(v, "item") else v for v in final_span)
+    words = np.asarray(word_ids, dtype=np.int64)
+    states = [c[0] for c in candidates]
+    n = len(final)
+    cond4 = final not in set(states)
+    cond2 = cond3 = False
+    witness = near_witness = None
+    for a in range(len(states)):
+        for b in range(a + 1, len(states)):
+            first, second = states[a], states[b]
+            if len(first) != n or len(second) != n:
+                continue                               # not the same span
+            p_set = [p for p in range(n) if final[p] == first[p] != second[p]
+                     and (blank is None or final[p] != blank)]
+            q_set = [q for q in range(n) if final[q] == second[q] != first[q]
+                     and (blank is None or final[q] != blank)]
+            if not (p_set and q_set):
+                continue
+            cond2 = True
+            p, q = min(((p, q) for p in p_set for q in q_set),
+                       key=lambda pq: (abs(int(words[pq[0]]) - int(words[pq[1]])), pq))
+            if abs(int(words[p]) - int(words[q])) <= 1:
+                cond3 = True
+                witness = (a, b, p, q)
+                break
+            if near_witness is None:
+                near_witness = (a, b, p, q)
+        if cond3:
+            break
+    flag = cond2 and cond3 and cond4
+    return dict(flag=flag, near=cond2 and not flag, cond2=cond2, cond3=cond3,
+                cond4=cond4, n_candidates=len(states),
+                witness=witness if witness is not None else near_witness)

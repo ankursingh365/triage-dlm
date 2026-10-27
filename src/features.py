@@ -55,6 +55,9 @@ Every feature carries a role, and the role decides where it may be used.
 Step 19c's script additionally screens every DETECTOR feature against the
 DEFINITIONAL ones; a near-copy (|Spearman| > 0.80 on wrong answers) inherits
 the circularity and is demoted.
+
+Step 23f ADDED `late_regret` at the end of this module, outside REGISTRY, so
+the step-19c matrix is unchanged (claude/step23e-preregistration.md).
 """
 
 from typing import Dict
@@ -299,3 +302,75 @@ def compute(traj) -> dict:
     }
     assert list(out) == FEATURE_NAMES, "compute() and REGISTRY disagree"
     return out
+
+
+# ===========================================================================
+#  Step 23f addition - late regret, the measure behind the weak form of Frozen
+# ===========================================================================
+# ADDED in step 23f (claude/step23e-preregistration.md, section 4.2). It is NOT
+# in REGISTRY: step 19c's feature matrix, and every result read from it, stay
+# exactly as certified. Step 23f writes late regret to its own table.
+#
+# The regret features above pool every round after a position's reveal, so an
+# early disagreement that the model later abandons counts the same as one it
+# still holds when decoding ends. Late regret looks only at the last rounds:
+# does the model, at the END, still disagree with tokens it has committed?
+
+LATE_ROUNDS = 8      # the last 8 rounds of the trajectory: rounds 56-63 of 64
+
+
+def late_regret_pairs(traj, rounds: int = LATE_ROUNDS, key=None):
+    """The (position, round) pairs behind late regret, per content position.
+
+    A pair is a content position i and a round t among the last `rounds`
+    rounds such that i was committed BEFORE t (revealed at r < t). Whether the
+    pair DISAGREES compares the model's argmax at i in round t with the token
+    it committed there - the argmax at its reveal round, as in `compute()`'s
+    regret features:
+
+        key=None   any different token id disagrees - the definition as first
+                   written, kept as a sensitivity row
+        key=f      amendment A1, the content guard (2026-10-16): `f` maps a
+                   token id to its content key, "" for a token without content
+                   (`gold_match.content_keyer`). The pair disagrees only when
+                   the late argmax carries content AND its key differs from
+                   the committed token's. The same word with or without a
+                   leading space agrees; an EOS, newline or punctuation argmax
+                   never disagrees.
+
+    Returns (positions, disagreements, pairs): three int arrays over the content
+    positions, in canvas order. A position committed in the window's last round
+    or later has no pair. The pairs do not depend on `key`.
+    """
+    steps = traj.pred_ids.shape[0]
+    final = traj.final_ids
+    pos = np.flatnonzero((final != traj.eos_id) & (final != traj.mask_id))
+    rev = traj.revealed_at()
+    pred = traj.pred_ids
+    start = max(0, steps - int(rounds))
+    disagree = np.zeros(pos.size, dtype=np.int64)
+    pairs = np.zeros(pos.size, dtype=np.int64)
+    for k, i in enumerate(pos):
+        r = int(rev[i])
+        window = pred[max(start, r + 1):, i]
+        pairs[k] = window.size
+        if key is None:
+            disagree[k] = int(np.sum(window != pred[r, i]))
+        else:
+            committed = key(int(pred[r, i]))
+            late = [key(int(v)) for v in window.tolist()]
+            disagree[k] = sum(1 for k_late in late if k_late and k_late != committed)
+    return pos, disagree, pairs
+
+
+def late_regret(traj, rounds: int = LATE_ROUNDS, key=None) -> float:
+    """Late regret: disagreeing pairs over all pairs (see `late_regret_pairs`;
+    `key` selects the amended comparison).
+
+    One pooled rate over (position, round) pairs, so an answer does not score
+    higher merely for being longer. NaN - never 0 - when the answer has no
+    such pair at all: no regret is measurable there, which is not zero regret.
+    """
+    _pos, disagree, pairs = late_regret_pairs(traj, rounds, key)
+    total = int(pairs.sum())
+    return float(disagree.sum()) / total if total else float("nan")

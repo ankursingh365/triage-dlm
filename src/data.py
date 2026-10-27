@@ -44,6 +44,15 @@ helps here, there is a bug - most likely evidence leaking into the prompt, or a
 retrieval index accidentally containing the questions. It carries no evidence
 passages by design, and `evidence_passages` is empty for every record.
 
+**TechQA** (`techqa_<domain>`, seven names) - our own technical dataset
+(Phase T, `claude/phase-t-techqa-plan.md`). Read from a local JSONL file by
+`_load_techqa`, never from the HF hub and never through the `data/raw` cache:
+a TechQA split names one frozen file (`src/techqa.py`, `SPLITS`), so there is
+no stale cache to fall into. Grounded items carry their source passage as
+`evidence_passages` (gold evidence for Step 26); computed and executed items
+carry none. Everything below this docstring that TriviaQA, HotpotQA and
+CommonsenseQA use is unchanged; the TechQA additions are marked `[TechQA]`.
+
 Splits
 ------
 Validation splits throughout. Test splits of TriviaQA and HotpotQA have hidden
@@ -90,7 +99,7 @@ class QARecord:
     model at generation time.
     """
 
-    dataset: str                    # "triviaqa" | "hotpotqa" | "commonsenseqa"
+    dataset: str                    # "triviaqa" | "hotpotqa" | "commonsenseqa" | "techqa_<domain>"
     qid: str                        # stable id, used as the trajectory filename
     question: str
 
@@ -187,11 +196,34 @@ def _norm_commonsenseqa(row) -> QARecord:
     )
 
 
+def _norm_techqa(row) -> QARecord:                          # [TechQA] Phase T
+    # The JSONL row carries far more (provenance, generator, checks); only what
+    # the pipeline needs becomes the record. A grounded item's passage is its
+    # gold evidence, stored as "Title: text" like HotpotQA's supporting facts.
+    # Computed and executed items have no passage.
+    src = row.get("source") or {}
+    title = str(src.get("title") or "").strip()
+    passage = str(src.get("passage") or "").strip()
+    grounded = src.get("kind") == "grounded"
+    return QARecord(
+        dataset=f"techqa_{row['domain']}",
+        qid=str(row["qid"]),
+        question=str(row["question"]).strip(),
+        gold_answers=_dedupe(row.get("gold_answers") or []),
+        evidence_titles=[title] if grounded and title else [],
+        evidence_passages=[f"{title}: {passage}"] if grounded and passage else [],
+    )
+
+
 SPECS = {
     "triviaqa": ("mandarjoshi/trivia_qa", "rc.nocontext", _norm_triviaqa),
     "hotpotqa": ("hotpotqa/hotpot_qa", "distractor", _norm_hotpotqa),
     "commonsenseqa": ("tau/commonsense_qa", None, _norm_commonsenseqa),
 }
+
+# [TechQA] Every dataset name with this prefix is a TechQA domain, loaded by
+# `_load_techqa` from a local JSONL split (src/techqa.py) instead of SPECS.
+TECHQA_PREFIX = "techqa_"
 
 
 def _dedupe(items) -> list[str]:
@@ -231,7 +263,13 @@ def load_records(name: str, n: Optional[int] = None,
     With `cache=True` the normalised records are written to
     `data/raw/<name>_<split>_<n>_<seed>.json`, so later steps do not re-download
     or re-normalise.
+
+    [TechQA] Names starting with `techqa_` are routed to `_load_techqa` before
+    anything else happens: no HF download, no cache, and `split` must name a
+    TechQA split explicitly.
     """
+    if name.startswith(TECHQA_PREFIX):                       # [TechQA]
+        return _load_techqa(name, n=n, seed=seed, split=split)  # [TechQA]
     if name not in SPECS:
         raise ValueError(f"unknown dataset {name!r}; expected one of {list(SPECS)}")
 
@@ -268,6 +306,43 @@ def load_records(name: str, n: Optional[int] = None,
             json.dumps([r.to_json() for r in records], ensure_ascii=False, indent=1),
             encoding="utf-8")
 
+    return records
+
+
+def _load_techqa(name: str, n: Optional[int] = None,          # [TechQA] Phase T
+                 seed: Optional[int] = None,
+                 split: str = "validation") -> list[QARecord]:
+    """Load `n` questions of one TechQA domain from a local JSONL split.
+
+    The same seeded sampling as `load_records` - shuffle the index list, keep
+    `n`, sort back - so a TechQA run is as reproducible and resumable as
+    Phase C. Three differences, all deliberate:
+
+      * no cache: the split file is itself frozen and hashed;
+      * no default split: "validation" is not a TechQA split, and
+        `techqa.split_path` says so instead of guessing;
+      * a malformed row raises instead of being skipped: skipping would
+        silently unbalance the domains.
+    """
+    from . import techqa            # local import: HF-only callers never load it
+
+    domain = techqa.domain_of_dataset(name)
+    seed = config.SEED if seed is None else seed
+    rows = [r for r in techqa.read_split(split) if r.get("domain") == domain]
+
+    idx = list(range(len(rows)))
+    if n is not None and n < len(idx):
+        random.Random(seed).shuffle(idx)
+        idx = sorted(idx[:n])
+
+    records = []
+    for i in idx:
+        rec = _norm_techqa(rows[i])
+        if not (rec.question and rec.gold_answers):
+            raise ValueError(f"{name}/{split}: row {rows[i].get('qid')!r} has no "
+                             f"question or no gold answers")
+        rec.split = split
+        records.append(rec)
     return records
 
 
