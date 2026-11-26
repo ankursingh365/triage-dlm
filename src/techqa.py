@@ -134,12 +134,20 @@ SPLITS: Dict[str, str] = {
     "t1_pilot": "pilot/t1_style_pilot.jsonl",
     "t3_batch1": "drafts/t3_batch1.jsonl",          # [T3d] added 2026-10-05
     "t4_batch1": "drafts/t4_batch1.jsonl",          # [T4d] added 2026-10-10
+    "t7_batch1": "drafts/t7_batch1.jsonl",          # [T7e] added 2026-11-15
+    "t4_batch2": "drafts/t4_batch2.jsonl",          # [T4d2] added 2026-11-15
+    "t4_batch3": "drafts/t4_batch3.jsonl",          # [T4d3] added 2026-11-17
+    "v1.0": "v1.0/techqa_v1.0.jsonl",          # [T7f] techqa v1.0, frozen 2026-11-18
 }
 # The script that writes each split, for the error message of `read_split`.
 SPLIT_BUILDERS: Dict[str, str] = {
     "t1_pilot": "scripts/stepT1_style_pilot.py",
     "t3_batch1": "scripts/stepT3d_assemble_batch.py --build",
     "t4_batch1": "scripts/stepT4d_assemble_batch.py --build",
+    "t7_batch1": "scripts/stepT7e_assemble_batch.py --build",
+    "t4_batch2": "scripts/stepT4d2_assemble_batch.py --build",
+    "t4_batch3": "scripts/stepT4d3_assemble_batch.py --build",
+    "v1.0": "scripts/stepT7f_freeze.py --freeze",
 }
 
 ITEM_KEYS = ("qid", "domain", "subdomain", "question", "gold_answers",
